@@ -15,7 +15,10 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+        Wrap,
+    },
 };
 use scraper::{ElementRef, Html, Selector};
 
@@ -127,6 +130,7 @@ struct Data {
     players: Vec<Record>,
     goalies: Vec<Record>,
     standings: Vec<Record>,
+    last_ten: Vec<Record>,
     season: String,
 }
 
@@ -255,9 +259,7 @@ fn available_seasons(league: League, current_id: &str) -> Result<Vec<Season>> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if !label.contains(league.name())
-            || !label.chars().take(4).all(|ch| ch.is_ascii_digit())
-        {
+        if !label.contains(league.name()) || !label.chars().take(4).all(|ch| ch.is_ascii_digit()) {
             continue;
         }
         let Some(value) = option.value().attr("value") else {
@@ -319,12 +321,14 @@ fn fetch_data(league: League, season: &Season) -> Result<Data> {
         .context("Kunde inte hämta hela spelartruppen")?;
     let goalies = fetch_goalies(league, &players_url, &team_names)
         .context("Kunde inte hämta målvaktsstatistik")?;
+    let last_ten = build_last_ten_table(&standings, &games);
     Ok(Data {
         games,
         games_boundary,
         players,
         goalies,
         standings,
+        last_ten,
         season: season.label.clone(),
     })
 }
@@ -456,11 +460,7 @@ fn extract_direct_table_rows(
         .collect()
 }
 
-fn fetch_all_players(
-    league: League,
-    url: &str,
-    standings_teams: &[String],
-) -> Result<Vec<Record>> {
+fn fetch_all_players(league: League, url: &str, standings_teams: &[String]) -> Result<Vec<Record>> {
     let body = http_client()?.get(url).send()?.error_for_status()?.text()?;
     let document = Html::parse_document(&body);
     let table_sel = Selector::parse("table").unwrap();
@@ -502,7 +502,12 @@ fn fetch_all_players(
         let team = page_teams
             .get(team_index)
             .or_else(|| standings_teams.get(team_index))
-            .with_context(|| format!("Kunde inte koppla spelarlistan till {}-lagen", league.name()))?;
+            .with_context(|| {
+                format!(
+                    "Kunde inte koppla spelarlistan till {}-lagen",
+                    league.name()
+                )
+            })?;
         for row in rows {
             let games = row[4].parse::<f64>().unwrap_or_default();
             let average = |index: usize| {
@@ -715,11 +720,144 @@ fn is_time(value: &str) -> bool {
         && minutes.chars().all(|ch| ch.is_ascii_digit())
 }
 
+fn parse_score(value: &str) -> Option<(u16, u16)> {
+    let (home, away) = value.split_once('-')?;
+    Some((home.trim().parse().ok()?, away.trim().parse().ok()?))
+}
+
 fn is_score(value: &str) -> bool {
-    let Some((home, away)) = value.split_once('-') else {
-        return false;
-    };
-    home.trim().parse::<u16>().is_ok() && away.trim().parse::<u16>().is_ok()
+    parse_score(value).is_some()
+}
+
+fn is_overtime_or_shootout(details: &str) -> bool {
+    let period_scores = details
+        .split([',', '(', ')'])
+        .map(str::trim)
+        .filter(|part| is_score(part))
+        .count();
+    if period_scores >= 4 {
+        return true;
+    }
+    details
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|token| {
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "ot" | "so" | "gws" | "öt" | "str" | "sd"
+            )
+        })
+}
+
+/// Bygger en fristående tabell på lagens tio senast spelade matcher.
+fn build_last_ten_table(standings: &[Record], games: &[Record]) -> Vec<Record> {
+    #[derive(Clone)]
+    struct Resultat {
+        date: String,
+        index: usize,
+        points: u8,
+        category: usize, // V, ÖV, ÖF, F
+        goals_for: u16,
+        goals_against: u16,
+    }
+
+    let mut by_team: std::collections::HashMap<String, Vec<Resultat>> = standings
+        .iter()
+        .filter_map(|row| row.0.get(1).cloned())
+        .map(|team| (team, Vec::new()))
+        .collect();
+
+    for (index, game) in games.iter().enumerate() {
+        let Some((home, away)) = game.0.get(1).and_then(|matchup| matchup.split_once(" - ")) else {
+            continue;
+        };
+        let Some((home_goals, away_goals)) = game.0.get(2).and_then(|score| parse_score(score))
+        else {
+            continue;
+        };
+        let extra_time = game
+            .0
+            .get(3)
+            .is_some_and(|details| is_overtime_or_shootout(details));
+        let (home_points, away_points, home_category, away_category) =
+            match home_goals.cmp(&away_goals) {
+                std::cmp::Ordering::Greater if extra_time => (2, 1, 1, 2),
+                std::cmp::Ordering::Greater => (3, 0, 0, 3),
+                std::cmp::Ordering::Less if extra_time => (1, 2, 2, 1),
+                std::cmp::Ordering::Less => (0, 3, 3, 0),
+                std::cmp::Ordering::Equal => (1, 1, 1, 1),
+            };
+        let date = game.0.first().cloned().unwrap_or_default();
+        if let Some(results) = by_team.get_mut(home.trim()) {
+            results.push(Resultat {
+                date: date.clone(),
+                index,
+                points: home_points,
+                category: home_category,
+                goals_for: home_goals,
+                goals_against: away_goals,
+            });
+        }
+        if let Some(results) = by_team.get_mut(away.trim()) {
+            results.push(Resultat {
+                date,
+                index,
+                points: away_points,
+                category: away_category,
+                goals_for: away_goals,
+                goals_against: home_goals,
+            });
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (original_rank, standing) in standings.iter().enumerate() {
+        let team = standing.0.get(1).cloned().unwrap_or_default();
+        let mut results = by_team.remove(&team).unwrap_or_default();
+        results.sort_by(|a, b| a.date.cmp(&b.date).then(a.index.cmp(&b.index)));
+        let recent = &results[results.len().saturating_sub(10)..];
+        let mut counts = [0usize; 4];
+        let mut points = 0u32;
+        let mut goals_for = 0u32;
+        let mut goals_against = 0u32;
+        for result in recent {
+            counts[result.category] += 1;
+            points += u32::from(result.points);
+            goals_for += u32::from(result.goals_for);
+            goals_against += u32::from(result.goals_against);
+        }
+        rows.push((
+            team,
+            recent.len(),
+            counts,
+            goals_for,
+            goals_against,
+            points,
+            original_rank,
+        ));
+    }
+    rows.sort_by(|a, b| {
+        b.5.cmp(&a.5)
+            .then((b.3 as i64 - b.4 as i64).cmp(&(a.3 as i64 - a.4 as i64)))
+            .then(b.3.cmp(&a.3))
+            .then(a.6.cmp(&b.6))
+    });
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, (team, gp, counts, gf, ga, points, _))| {
+            Record(vec![
+                (index + 1).to_string(),
+                team,
+                gp.to_string(),
+                counts[0].to_string(),
+                counts[1].to_string(),
+                counts[2].to_string(),
+                counts[3].to_string(),
+                format!("{gf}-{ga}"),
+                (gf as i64 - ga as i64).to_string(),
+                points.to_string(),
+            ])
+        })
+        .collect()
 }
 
 fn all_season_games(rows: Vec<Record>) -> (Vec<Record>, usize) {
@@ -842,9 +980,9 @@ struct App {
     sort: Option<(usize, bool, bool)>,
     search_query: String,
     searching: bool,
-    searching_team: bool,
     team_filter: String,
-    team_query: String,
+    selecting_team: bool,
+    team_selection: usize,
     status: String,
     live_games: Vec<Record>,
     last_live_refresh: Instant,
@@ -1070,11 +1208,7 @@ fn sort_records(
     }
 }
 
-fn next_sort_direction(
-    current: Option<(usize, bool, bool)>,
-    col: usize,
-    by_team: bool,
-) -> bool {
+fn next_sort_direction(current: Option<(usize, bool, bool)>, col: usize, by_team: bool) -> bool {
     match current {
         Some((old_col, desc, old_team)) if old_col == col && old_team == by_team => !desc,
         _ => true,
@@ -1099,15 +1233,15 @@ fn run_stats_ui(
         sort: None,
         search_query: String::new(),
         searching: false,
-        searching_team: false,
         team_filter: String::new(),
-        team_query: String::new(),
+        selecting_team: false,
+        team_selection: 0,
         status: "Redo.".into(),
         live_games: Vec::new(),
         last_live_refresh: Instant::now(),
     };
     loop {
-        if app.tab == 4 && app.last_live_refresh.elapsed() >= Duration::from_secs(30) {
+        if app.tab == 5 && app.last_live_refresh.elapsed() >= Duration::from_secs(30) {
             let teams: Vec<String> = app
                 .data
                 .standings
@@ -1141,6 +1275,7 @@ fn run_stats_ui(
                 "SPELARE",
                 app.league.table_tab_label(),
                 "MÅLVAKTER",
+                "SENASTE 10",
                 "LIVE",
             ]
             .iter()
@@ -1216,6 +1351,10 @@ fn run_stats_ui(
                     ],
                     &app.data.goalies,
                 ),
+                4 => (
+                    vec!["#", "Lag", "SP", "V", "ÖV", "ÖF", "F", "GM-IM", "MS", "P"],
+                    &app.data.last_ten,
+                ),
                 _ => (
                     vec!["Match", "Ställning", "Period / tid"],
                     &app.live_games,
@@ -1266,6 +1405,18 @@ fn run_stats_ui(
                     Constraint::Length(8),
                     Constraint::Length(13),
                 ],
+                4 => vec![
+                    Constraint::Length(5),
+                    Constraint::Min(26),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(9),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                ],
                 _ => vec![
                     Constraint::Min(35),
                     Constraint::Length(12),
@@ -1288,6 +1439,19 @@ fn run_stats_ui(
                     r.0.iter()
                         .enumerate()
                         .map(|(index, value)| {
+                            if app.tab == 0 && index == 1 && !app.team_filter.is_empty() {
+                                let selected_style = Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Yellow)
+                                    .add_modifier(Modifier::BOLD);
+                                if let Some((home, away)) = value.split_once(" - ") {
+                                    return Cell::from(Line::from(vec![
+                                        Span::styled(home.to_owned(), if home == app.team_filter { selected_style } else { Style::default() }),
+                                        Span::raw(" - "),
+                                        Span::styled(away.to_owned(), if away == app.team_filter { selected_style } else { Style::default() }),
+                                    ]));
+                                }
+                            }
                             let cell = Cell::from(value.clone());
                             if (app.tab == 1 || app.tab == 2 || app.tab == 3)
                                 && app.sort.is_some_and(|(col, _, _)| col == index)
@@ -1316,6 +1480,7 @@ fn run_stats_ui(
                 1 => player_title.as_str(),
                 2 => standings_title.as_str(),
                 3 => goalies_title.as_str(),
+                4 => " SENASTE 10 OMGÅNGARNA · formtabell ",
                 _ => " LIVE · pågående matcher · uppdateras var 30:e sekund ",
             };
             let header = Row::new(
@@ -1364,26 +1529,7 @@ fn run_stats_ui(
                 state.select(Some(selected + separators_before));
             }
             frame.render_stateful_widget(table, chunks[1], &mut state);
-            let footer = if app.searching_team {
-                Line::from(vec![
-                    Span::styled(
-                        "Sök lag: ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{}▏", app.team_query),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "  Enter: filtrera  Esc: rensa lagfilter",
-                        Style::default().fg(Color::Gray),
-                    ),
-                ])
-            } else if app.searching {
+            let footer = if app.searching {
                 Line::from(vec![
                     Span::styled(
                         "Sök spelare: ",
@@ -1406,10 +1552,11 @@ fn run_stats_ui(
                 Line::from(Span::styled(&app.status, Style::default().fg(Color::White)))
             };
             let side_help = match app.tab {
-                0 => "f filtrera matcher på lag",
-                1 => "/ namn | l lagfilter | g/a/p/x stats | i PIM | m/b/e snitt (versaler = lagvis)",
+                0 => "t välj lag för matcher",
+                1 => "/ namn | t välj lag | g/a/p/x stats | i PIM | m/b/e snitt (versaler = lagvis)",
                 2 => "Sortera: p poäng | s poängsnitt (tryck igen för omvänd ordning)",
                 3 => "g GP | s skott emot | v räddnings% | w vinster | c räddade (versaler = lagvis)",
+                4 => "Poäng från varje lags 10 senast spelade matcher · ÖV/ÖF = övertidsvinst/förlust",
                 _ => "Pågående matcher · uppdateras automatiskt var 30:e sekund",
             };
             let help_lines = vec![
@@ -1421,6 +1568,20 @@ fn run_stats_ui(
                 Line::from(Span::styled(side_help, Style::default().fg(Color::Cyan))),
             ];
             frame.render_widget(Paragraph::new(help_lines), chunks[2]);
+            if app.selecting_team {
+                let teams: Vec<String> = std::iter::once("Alla lag".to_owned())
+                    .chain(app.data.standings.iter().filter_map(|row| row.0.get(1).cloned()))
+                    .collect();
+                let popup = centered_rect(area, 46, (teams.len() as u16 + 2).min(area.height));
+                frame.render_widget(Clear, popup);
+                let items = teams.iter().map(|team| ListItem::new(team.as_str())).collect::<Vec<_>>();
+                let list = List::new(items)
+                    .block(Block::default().title(" Välj lag ").borders(Borders::ALL))
+                    .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD));
+                let mut state = ListState::default();
+                state.select(Some(app.team_selection.min(teams.len().saturating_sub(1))));
+                frame.render_stateful_widget(list, popup, &mut state);
+            }
         })?;
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(key) = event::read()?
@@ -1452,30 +1613,34 @@ fn run_stats_ui(
                 }
                 continue;
             }
-            if app.searching_team {
+            if app.selecting_team {
+                let team_count = app.data.standings.len() + 1;
                 match key.code {
-                    KeyCode::Esc => {
-                        app.team_filter.clear();
-                        app.team_query.clear();
-                        app.searching_team = false;
-                        app.selected = 0;
-                        app.status = "Lagfilter rensat; visar alla lag.".into();
+                    KeyCode::Esc => app.selecting_team = false,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.team_selection = app.team_selection.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.team_selection =
+                            (app.team_selection + 1).min(team_count.saturating_sub(1))
                     }
                     KeyCode::Enter => {
-                        app.team_filter = app.team_query.trim().to_owned();
-                        app.searching_team = false;
+                        app.team_filter = if app.team_selection == 0 {
+                            String::new()
+                        } else {
+                            app.data.standings[app.team_selection - 1]
+                                .0
+                                .get(1)
+                                .cloned()
+                                .unwrap_or_default()
+                        };
+                        app.selecting_team = false;
                         app.selected = 0;
                         app.status = if app.team_filter.is_empty() {
-                            "Visar spelare från alla lag.".into()
+                            "Visar alla lag.".into()
                         } else {
-                            format!("Filtrerat på lag: {}", app.team_filter)
+                            format!("Visar {}.", app.team_filter)
                         };
-                    }
-                    KeyCode::Backspace => {
-                        app.team_query.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        app.team_query.push(c);
                     }
                     _ => {}
                 }
@@ -1489,25 +1654,32 @@ fn run_stats_ui(
                     app.search_query.clear();
                     app.selected = 0;
                 }
-                KeyCode::Char('l') if app.tab == 1 => {
-                    app.searching_team = true;
-                    app.team_query = app.team_filter.clone();
-                }
-                KeyCode::Char('f') if app.tab == 0 => {
-                    app.searching_team = true;
-                    app.team_query = app.team_filter.clone();
+                KeyCode::Char('t') if app.tab == 0 || app.tab == 1 => {
+                    let teams: Vec<String> = std::iter::once(String::new())
+                        .chain(
+                            app.data
+                                .standings
+                                .iter()
+                                .filter_map(|row| row.0.get(1).cloned()),
+                        )
+                        .collect();
+                    app.team_selection = teams
+                        .iter()
+                        .position(|team| *team == app.team_filter)
+                        .unwrap_or(0);
+                    app.selecting_team = true;
                 }
                 KeyCode::Tab | KeyCode::Right => {
-                    app.tab = (app.tab + 1) % 5;
+                    app.tab = (app.tab + 1) % 6;
                     app.selected = 0;
-                    if app.tab == 4 {
+                    if app.tab == 5 {
                         app.last_live_refresh = Instant::now() - Duration::from_secs(30);
                     }
                 }
                 KeyCode::Left => {
-                    app.tab = (app.tab + 4) % 5;
+                    app.tab = (app.tab + 5) % 6;
                     app.selected = 0;
-                    if app.tab == 4 {
+                    if app.tab == 5 {
                         app.last_live_refresh = Instant::now() - Duration::from_secs(30);
                     }
                 }
@@ -1517,15 +1689,13 @@ fn run_stats_ui(
                         1 => app.filtered_players().len(),
                         2 => app.data.standings.len(),
                         3 => app.data.goalies.len(),
+                        4 => app.data.last_ten.len(),
                         _ => app.live_games.len(),
                     };
                     app.selected = app.selected.saturating_add(1).min(len.saturating_sub(1));
                 }
                 KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
-                KeyCode::PageUp
-                | KeyCode::Char('[')
-                | KeyCode::PageDown
-                | KeyCode::Char(']') => {
+                KeyCode::PageUp | KeyCode::Char('[') | KeyCode::PageDown | KeyCode::Char(']') => {
                     let next = if matches!(key.code, KeyCode::PageUp | KeyCode::Char('[')) {
                         (app.season_index + 1).min(app.seasons.len().saturating_sub(1))
                     } else {
@@ -1540,9 +1710,7 @@ fn run_stats_ui(
                                 app.sort = None;
                                 app.status = format!("Visar {}.", app.data.season);
                             }
-                            Err(error) => {
-                                app.status = format!("Kunde inte byta säsong: {error:#}")
-                            }
+                            Err(error) => app.status = format!("Kunde inte byta säsong: {error:#}"),
                         }
                     } else {
                         app.status = if matches!(key.code, KeyCode::PageUp | KeyCode::Char('[')) {
@@ -1552,7 +1720,7 @@ fn run_stats_ui(
                         };
                     }
                 }
-                KeyCode::Char('r') if app.tab == 4 => {
+                KeyCode::Char('r') if app.tab == 5 => {
                     let teams: Vec<String> = app
                         .data
                         .standings
@@ -1573,15 +1741,17 @@ fn run_stats_ui(
                     }
                     app.last_live_refresh = Instant::now();
                 }
-                KeyCode::Char('r') => match fetch_data(app.league, &app.seasons[app.season_index]) {
-                    Ok(data) => {
-                        app.data = data;
-                        app.selected = app.data.games_boundary;
-                        app.sort = None;
-                        app.status = "Data uppdaterad.".into();
+                KeyCode::Char('r') => {
+                    match fetch_data(app.league, &app.seasons[app.season_index]) {
+                        Ok(data) => {
+                            app.data = data;
+                            app.selected = app.data.games_boundary;
+                            app.sort = None;
+                            app.status = "Data uppdaterad.".into();
+                        }
+                        Err(error) => app.status = format!("Uppdatering misslyckades: {error:#}"),
                     }
-                    Err(error) => app.status = format!("Uppdatering misslyckades: {error:#}"),
-                },
+                }
                 KeyCode::Char('g')
                 | KeyCode::Char('s')
                 | KeyCode::Char('v')
@@ -1624,7 +1794,11 @@ fn run_stats_ui(
                     );
                 }
                 KeyCode::Char('p') | KeyCode::Char('s') if app.tab == 2 => {
-                    let col = if key.code == KeyCode::Char('p') { 9 } else { 10 };
+                    let col = if key.code == KeyCode::Char('p') {
+                        9
+                    } else {
+                        10
+                    };
                     let descending = next_sort_direction(app.sort, col, false);
                     sort_records(&mut app.data.standings, col, descending, false, false);
                     app.sort = Some((col, descending, false));
@@ -1717,7 +1891,8 @@ fn run_app(mut terminal: Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     let mut last_error: Option<String> = None;
 
     loop {
-        let Some(league) = select_league(&mut terminal, &mut selected_index, last_error.as_deref())?
+        let Some(league) =
+            select_league(&mut terminal, &mut selected_index, last_error.as_deref())?
         else {
             return Ok(());
         };
@@ -1825,8 +2000,16 @@ mod tests {
                 seasons[season_index].label
             );
             assert!(!data.games.is_empty(), "games tom för {}", league.name());
-            assert!(!data.players.is_empty(), "players tom för {}", league.name());
-            assert!(!data.goalies.is_empty(), "goalies tom för {}", league.name());
+            assert!(
+                !data.players.is_empty(),
+                "players tom för {}",
+                league.name()
+            );
+            assert!(
+                !data.goalies.is_empty(),
+                "goalies tom för {}",
+                league.name()
+            );
 
             let teams: Vec<String> = data
                 .standings
