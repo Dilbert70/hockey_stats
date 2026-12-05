@@ -37,16 +37,8 @@ impl League {
     fn name(self) -> &'static str {
         match self {
             Self::Shl => "SHL",
-            Self::HockeyAllsvenskan => "HockeyAllsvenskan",
+            Self::HockeyAllsvenskan => "Hockeyallsvenska",
             Self::Sdhl => "SDHL",
-        }
-    }
-
-    fn description(self) -> &'static str {
-        match self {
-            Self::Shl => "Svenska Hockeyligan (14 lag)",
-            Self::HockeyAllsvenskan => "HockeyAllsvenskan (14 lag)",
-            Self::Sdhl => "Svenska Damhockeyligan (10 lag)",
         }
     }
 
@@ -1042,7 +1034,7 @@ fn select_league(
         terminal.draw(|frame| {
             let area = frame.area();
             let extra_error = if error_message.is_some() { 4 } else { 0 };
-            let box_area = centered_rect(area, 64, 15 + extra_error);
+            let box_area = centered_rect(area, 42, 12 + extra_error);
             frame.render_widget(Clear, box_area);
 
             let block = Block::default()
@@ -1052,28 +1044,12 @@ fn select_league(
             let inner = block.inner(box_area);
             frame.render_widget(block, box_area);
 
-            let mut lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Välj vilken serie du vill se statistik från:",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-            ];
+            let mut lines = vec![Line::from("")];
 
             for (idx, league) in LEAGUES.iter().enumerate() {
                 let is_selected = idx == *selected_index;
                 let marker = if is_selected { "▶" } else { " " };
-                let default_tag = if idx == 0 { " (standard)" } else { "" };
-                let text = format!(
-                    " {marker} {}. {:<18} — {}{} ",
-                    idx + 1,
-                    league.name(),
-                    league.description(),
-                    default_tag
-                );
+                let text = format!(" {marker} {}", league.name());
                 let style = if is_selected {
                     Style::default()
                         .fg(Color::Black)
@@ -1095,7 +1071,7 @@ fn select_league(
 
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "↑/↓ eller j/k välj · 1-3 snabbval · Enter öppna · q/Esc avsluta",
+                "↑/↓ välj · Enter öppna · q avsluta",
                 Style::default().fg(Color::Gray),
             )));
 
@@ -1462,7 +1438,12 @@ fn run_stats_ui(
                             }
                         })
                         .collect::<Vec<_>>();
-                rows.push(Row::new(cells));
+                let row = Row::new(cells);
+                rows.push(if (app.tab == 0 || app.tab == 1) && record_index % 2 == 1 {
+                    row.style(Style::default().add_modifier(Modifier::BOLD))
+                } else {
+                    row
+                });
             }
             let player_title = format!(
                 " SPELARE ({}) {} ",
@@ -1948,7 +1929,7 @@ mod tests {
             [League::Shl, League::HockeyAllsvenskan, League::Sdhl]
         );
         assert_eq!(LEAGUES[0].name(), "SHL");
-        assert_eq!(LEAGUES[1].name(), "HockeyAllsvenskan");
+        assert_eq!(LEAGUES[1].name(), "Hockeyallsvenska");
         assert_eq!(LEAGUES[2].name(), "SDHL");
     }
 
